@@ -22,6 +22,7 @@
     tbody tr + tr { border-top: 1px solid #e5ebe7; }
     th:first-child, td:first-child { text-align: start; padding-left: 0.45rem; }
     .aging th:first-child { width: 34%; }
+    .aging .aging-section th { width: auto; text-align: start; background: #e7f1ea; color: #31473b; font-weight: 700; }
     .rma th:first-child { width: 21%; }
     .rma .panels { width: 9%; }
     .detail, .comparison { display: block; font-size: 0.76rem; }
@@ -77,7 +78,7 @@
       grid.append(head, body);
       box.append(grid);
       where.append(box);
-      return body;
+      return { grid, body };
     }
 
     function metric(cell, value, delta, unit, direction, rate = false) {
@@ -126,8 +127,7 @@
       showPeriod(data.sourceTimes.join(' | '));
       for (const { family, label, rows } of data.families) {
         ui.report.append(element('h2', label));
-        const body = table(ui.report, 'rma', ['Month', 'Total', 'P', 'F',
-          'P% (± pts vs last month)', 'F% (± pts vs last month)']);
+        const { body } = table(ui.report, 'rma', ['Month', 'Total', 'P', 'F', 'F% (± pts vs last month)']);
         const months = rows.map((row, index) => {
           const tr = element('tr');
           const label = enMonth.format(new Date(row.month + '-01T00:00:00Z'))
@@ -135,11 +135,10 @@
           const month = element('th', label);
           month.scope = 'row';
           if (row.notes.length) month.append(element('small', row.notes.join(' · '), 'detail'));
-          const pass = element('td'), fail = element('td');
-          metric(pass, row.passRate, row.passPts, ' pts', 1, true);
+          const fail = element('td');
           metric(fail, row.failRate, row.failPts, ' pts', -1, true);
           const panels = [row.total, row.pass, row.fail].map(n => element('td', n == null ? dash : enNumber.format(n)));
-          tr.append(month, ...panels, pass, fail);
+          tr.append(month, ...panels, fail);
           return tr;
         });
         body.append(...months.slice(0, 4));
@@ -167,49 +166,110 @@
         bad_week: 'This report link is invalid.',
         bad_cursor: 'This report page is invalid.',
         changed: 'The comparison snapshot changed. Reopen the report to refresh the list.',
+        aging_changed: 'The aging list changed. Reopen the report to refresh the list.',
       };
       ui.status.textContent = labels[error.message] || 'Could not load the report. Try opening it again.';
     }
 
     function agingList(week) {
-      let body, asOf, prevAsOf, next;
+      const cats = ['RAM', 'SSD', 'MicroSD', 'CPU', 'Other'];
+      const counters = ['sku60', 'sku90', 'prevSku60', 'prevSku90'];
+      const rank = new Map(cats.map((cat, index) => [cat, index]));
+      const displayed = new Set(), cursors = new Set(), sectionRows = [];
+      let grid, activeBody, lastCat, asOf, prevAsOf, next, firstBuckets;
+      let flat = false, stopped = false;
+
+      function clearList() {
+        stopped = true;
+        ui.report.replaceChildren();
+        ui.period.hidden = true;
+        ui.more.hidden = true;
+      }
+
+      function categoryBuckets(data) {
+        const count = value => Number.isSafeInteger(value) && value >= 0;
+        if (!Array.isArray(data.byCat) || data.byCat.length !== cats.length
+            || !cats.every((cat, i) => {
+              const bucket = data.byCat[i];
+              return bucket && bucket.cat === cat && count(bucket.sku60) && count(bucket.sku90)
+                && (bucket.prevSku60 === null || count(bucket.prevSku60))
+                && (bucket.prevSku90 === null || count(bucket.prevSku90));
+            }) || !data.rows.every(row => rank.has(row.cat))) return null;
+        return new Map(data.byCat.map(bucket => [bucket.cat, bucket]));
+      }
+
       async function load() {
+        if (stopped || next === null || ui.more.disabled) return;
         ui.more.disabled = true;
         ui.status.textContent = 'Loading…';
         try {
           const data = await getReport('aging', week, next);
-          if (!data.asOf || (body && (data.asOf !== asOf || data.prevAsOf !== prevAsOf))) {
-            ui.report.replaceChildren();
-            ui.period.hidden = true;
-            ui.more.hidden = true;
+          if (!data.asOf || (grid && (data.asOf !== asOf || data.prevAsOf !== prevAsOf))) {
+            clearList();
             if (data.asOf) throw new Error('changed');
             ui.status.textContent = data.status;
             return;
           }
-          if (!body) {
+          const buckets = flat ? null : categoryBuckets(data);
+          if ((data.next !== null && cursors.has(data.next)) || (buckets && firstBuckets
+              && cats.some(cat => counters.some(key => buckets.get(cat)[key] !== firstBuckets.get(cat)[key])))) {
+            throw new Error('aging_changed');
+          }
+          const pageSkus = new Set();
+          let pageRank = rank.get(lastCat) ?? 0;
+          for (const row of data.rows) {
+            if (displayed.has(row.sku) || pageSkus.has(row.sku) || (buckets && rank.get(row.cat) < pageRank)) {
+              throw new Error('aging_changed');
+            }
+            pageSkus.add(row.sku);
+            if (buckets) pageRank = rank.get(row.cat);
+          }
+
+          if (!grid) {
             asOf = data.asOf;
             prevAsOf = data.prevAsOf;
             showPeriod(data.periodLabel);
-            body = table(ui.report, 'aging', ['SKU / Name', '≥60d units (± % vs last week)', '≥90d units (± % vs last week)']);
+            ({ grid, body: activeBody } = table(ui.report, 'aging',
+              ['SKU / Name', '≥60d units (± % vs last week)', '≥90d units (± % vs last week)']));
+          }
+          if (buckets) {
+            firstBuckets ??= buckets;
+          } else if (!flat) {
+            flat = true;
+            for (const headerRow of sectionRows.splice(0)) headerRow.remove();
           }
           for (const row of data.rows) {
+            if (buckets && row.cat !== lastCat) {
+              if (lastCat !== undefined) {
+                activeBody = element('tbody');
+                grid.append(activeBody);
+              }
+              const bucket = buckets.get(row.cat);
+              const headerRow = element('tr', null, 'aging-section');
+              const header = element('th', row.cat + ' · ≥60d ' + enNumber.format(bucket.sku60)
+                + ' SKUs · ≥90d ' + enNumber.format(bucket.sku90) + ' SKUs');
+              header.colSpan = 3;
+              header.scope = 'rowgroup';
+              headerRow.append(header);
+              activeBody.append(headerRow);
+              sectionRows.push(headerRow);
+              lastCat = row.cat;
+            }
             const tr = element('tr'), sku = element('th', row.sku), aged60 = element('td'), aged90 = element('td');
             sku.scope = 'row';
             if (row.name !== row.sku) sku.append(element('small', row.name, 'detail'));
             metric(aged60, row.aged60, row.delta60, '%', -1);
             metric(aged90, row.aged90, row.delta90, '%', -1);
             tr.append(sku, aged60, aged90);
-            body.append(tr);
+            activeBody.append(tr);
           }
+          for (const sku of pageSkus) displayed.add(sku);
           next = data.next;
+          if (next !== null) cursors.add(next);
           ui.more.hidden = next === null;
-          ui.status.textContent = [data.status, !body.children.length && 'No aged stock.'].filter(Boolean).join(' · ');
+          ui.status.textContent = [data.status, !displayed.size && 'No aged stock.'].filter(Boolean).join(' · ');
         } catch (error) {
-          if (['invalid_token', 'forbidden', 'report_disabled'].includes(error.message)) {
-            ui.report.replaceChildren();
-            ui.period.hidden = true;
-            ui.more.hidden = true;
-          }
+          if (['invalid_token', 'forbidden', 'report_disabled', 'aging_changed'].includes(error.message)) clearList();
           showError(error);
         } finally {
           ui.more.disabled = false;
